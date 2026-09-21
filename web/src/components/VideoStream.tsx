@@ -6,6 +6,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import type { MonitorInfo } from "@/lib/types";
+import { useRemoteKeyboard } from "@/lib/useRemoteKeyboard";
 
 type Edge = "top" | "bottom" | "left" | "right";
 interface Crop { x1: number; y1: number; x2: number; y2: number }
@@ -16,15 +17,29 @@ interface Props {
   drawMode:    boolean;
   onFrameDraw: (rect: { x: number; y: number; width: number; height: number }) => void;
   sendAction?: (action: Record<string, unknown>) => void;
+  /** Forward physical keys to the agent. Off while a FrameModal is open. */
+  remoteKeyboard?: boolean;
 }
 
 const HANDLE = 36; // px — touch target size for each edge handle
 
-export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction }: Props) {
+export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction, remoteKeyboard = true }: Props) {
   const videoRef     = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const activeEdge   = useRef<Edge | null>(null);
   const [crop, setCrop] = useState<Crop>({ x1: 0.1, y1: 0.1, x2: 0.9, y2: 0.9 });
+
+  const { flushKeyboard } = useRemoteKeyboard({
+    enabled: Boolean(sendAction) && remoteKeyboard && !drawMode,
+    sendAction: sendAction ?? (() => {}),
+  });
+  const suppressClickRef = useRef(false);
+  const touchScrollRef   = useRef<{ y: number } | null>(null);
+  const scrollApiRef     = useRef({
+    drawMode: false,
+    sendScroll: (_x: number, _y: number, _dy: number) => {},
+    moveEdge:   (_x: number, _y: number) => {},
+  });
 
   useEffect(() => {
     if (videoRef.current && stream) videoRef.current.srcObject = stream;
@@ -43,6 +58,33 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
     };
   }
 
+  /** Map container point → monitor-relative [0,1], accounting for letterboxing. */
+  function clientToMonitorRel(clientX: number, clientY: number) {
+    if (!monitor) return { rel_x: 0.5, rel_y: 0.5 };
+    const rect = containerRef.current!.getBoundingClientRect();
+    const tapX = clientX - rect.left;
+    const tapY = clientY - rect.top;
+    const monAspect = monitor.width / monitor.height;
+    const conAspect = rect.width / rect.height;
+    let lx = 0, ly = 0, lw = 1, lh = 1;
+    if (conAspect > monAspect) { lw = monAspect / conAspect; lx = (1 - lw) / 2; }
+    else                       { lh = conAspect / monAspect; ly = (1 - lh) / 2; }
+    return {
+      rel_x: Math.max(0, Math.min(1, (tapX / rect.width  - lx) / lw)),
+      rel_y: Math.max(0, Math.min(1, (tapY / rect.height - ly) / lh)),
+    };
+  }
+
+  function sendScroll(clientX: number, clientY: number, delta_y: number) {
+    if (!sendAction || !monitor || !delta_y || !remoteKeyboard) return;
+    flushKeyboard();
+    const { rel_x, rel_y } = clientToMonitorRel(clientX, clientY);
+    sendAction({
+      type: "scroll", delta_y, rel_x, rel_y,
+      monitor_width: monitor.width, monitor_height: monitor.height,
+    });
+  }
+
   function moveEdge(clientX: number, clientY: number) {
     const edge = activeEdge.current;
     if (!edge) return;
@@ -57,6 +99,8 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
       }
     });
   }
+
+  scrollApiRef.current = { drawMode, sendScroll, moveEdge };
 
   function confirmCrop() {
     if (!monitor) return;
@@ -86,25 +130,89 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
 
   function handleTap(e: React.MouseEvent<HTMLDivElement>) {
     if (drawMode || !sendAction || !monitor) return;
-    const rect = containerRef.current!.getBoundingClientRect();
-    const tapX = e.clientX - rect.left;
-    const tapY = e.clientY - rect.top;
-
-    // Letterbox offsets (same logic as confirmCrop)
-    const monAspect = monitor.width / monitor.height;
-    const conAspect = rect.width / rect.height;
-    let lx = 0, ly = 0, lw = 1, lh = 1;
-    if (conAspect > monAspect) { lw = monAspect / conAspect; lx = (1 - lw) / 2; }
-    else                       { lh = conAspect / monAspect; ly = (1 - lh) / 2; }
-
-    const rel_x = Math.max(0, Math.min(1, (tapX / rect.width  - lx) / lw));
-    const rel_y = Math.max(0, Math.min(1, (tapY / rect.height - ly) / lh));
-
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    flushKeyboard();
+    const { rel_x, rel_y } = clientToMonitorRel(e.clientX, e.clientY);
     sendAction({
       type: "mouse_click", rel_x, rel_y, button: "left", clicks: 1,
       monitor_width: monitor.width, monitor_height: monitor.height,
     });
   }
+
+  // Native non-passive listeners (React onWheel/onTouchMove are passive).
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    let pending = 0;
+    let pendingXY = { x: 0, y: 0 };
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushScroll = () => {
+      flushTimer = null;
+      if (!pending) return;
+      const dy = pending;
+      pending = 0;
+      scrollApiRef.current.sendScroll(pendingXY.x, pendingXY.y, dy);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (scrollApiRef.current.drawMode) return;
+      e.preventDefault();
+      pendingXY = { x: e.clientX, y: e.clientY };
+      const steps = Math.max(1, Math.min(6, Math.round(Math.abs(e.deltaY) / 80) || 1));
+      pending += e.deltaY > 0 ? -steps : steps;
+      if (!flushTimer) flushTimer = setTimeout(flushScroll, 50);
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (scrollApiRef.current.drawMode) return;
+      if (e.touches.length !== 1) return;
+      touchScrollRef.current = { y: e.touches[0].clientY };
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (scrollApiRef.current.drawMode) {
+        if (activeEdge.current) {
+          e.preventDefault();
+          scrollApiRef.current.moveEdge(e.touches[0].clientX, e.touches[0].clientY);
+        }
+        return;
+      }
+      const state = touchScrollRef.current;
+      if (!state || e.touches.length !== 1) return;
+      const y = e.touches[0].clientY;
+      const dy = state.y - y;
+      if (Math.abs(dy) < 18) return;
+      e.preventDefault();
+      suppressClickRef.current = true;
+      pendingXY = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      const steps = Math.max(1, Math.min(4, Math.round(Math.abs(dy) / 28)));
+      pending += dy > 0 ? steps : -steps;
+      state.y = y;
+      if (!flushTimer) flushTimer = setTimeout(flushScroll, 50);
+    };
+
+    const onTouchEnd = () => {
+      touchScrollRef.current = null;
+      activeEdge.current = null;
+      if (flushTimer) { clearTimeout(flushTimer); flushScroll(); }
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: false });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd);
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      if (flushTimer) clearTimeout(flushTimer);
+    };
+  }, []);
 
   // ── Edge handle helpers ─────────────────────────────────────────────────────
 
@@ -126,12 +234,11 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
       onMouseMove={(e) => { if (drawMode && activeEdge.current) moveEdge(e.clientX, e.clientY); }}
       onMouseUp={() => { activeEdge.current = null; }}
       onMouseLeave={() => { activeEdge.current = null; }}
-      onTouchMove={(e) => { if (drawMode && activeEdge.current) { e.preventDefault(); moveEdge(e.touches[0].clientX, e.touches[0].clientY); } }}
-      onTouchEnd={() => { activeEdge.current = null; }}
       style={{
         position: "relative", width: "100%", height: "100%",
         background: "#000", overflow: "hidden",
         userSelect: "none", WebkitUserSelect: "none",
+        touchAction: "none",
       }}
     >
       <video

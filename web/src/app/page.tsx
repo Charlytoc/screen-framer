@@ -170,6 +170,7 @@ export default function Home() {
             drawMode={drawMode}
             onFrameDraw={handleFrameDraw}
             sendAction={sendAction}
+            remoteKeyboard={!mainModalOpen && !expandedFrame}
           />
         </Box>
 

@@ -4,7 +4,9 @@
  *
  * • The cropped video fills as much of the screen as possible.
  * • Tapping the video sends a mouse_click at that relative position.
- * • Bottom toolbar: unified textarea with inline <KEY>...</KEY> syntax + key chips.
+ * • Wheel / trackpad / vertical swipe sends scroll.
+ * • Physical keyboard is forwarded live (unless focus is in the command box).
+ * • Bottom toolbar: command textarea with inline <KEY>...</KEY> syntax + key chips.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -18,6 +20,7 @@ import {
 } from "@mantine/core";
 import type { MonitorInfo, ObservationFrame, KeyCombo } from "@/lib/types";
 import { getCombos, saveCombo, deleteCombo } from "@/lib/api";
+import { useRemoteKeyboard } from "@/lib/useRemoteKeyboard";
 
 interface Props {
   frame:        ObservationFrame;
@@ -54,6 +57,12 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
   const [newComboName, setNewComboName] = useState("");
   const [newComboKeys, setNewComboKeys] = useState("");
   const [clickFeedback, setClickFeedback] = useState<{ x: number; y: number } | null>(null);
+  const suppressClickRef = useRef(false);
+  const touchScrollRef   = useRef<{ y: number; scrolled: boolean } | null>(null);
+  const scrollMathRef    = useRef({
+    clientToRel: (_x: number, _y: number) => ({ localX: 0, localY: 0, rel_x: 0.5, rel_y: 0.5 }),
+    sendScroll:  (_rx: number, _ry: number, _dy: number) => {},
+  });
 
   const videoRef = useCallback((el: HTMLVideoElement | null) => {
     videoElRef.current = el;
@@ -65,6 +74,8 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
   }, [stream]);
 
   useEffect(() => { getCombos().then(setCombos); }, []);
+
+  const { flushKeyboard } = useRemoteKeyboard({ frameId: frame.id, sendAction });
 
   useEffect(() => {
     const el = containerRef.current;
@@ -85,22 +96,119 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
   const offsetX = -frame.x * scale + (dim.w - frame.width  * scale) / 2;
   const offsetY = -frame.y * scale + (dim.h - frame.height * scale) / 2;
 
+  function clientToRel(clientX: number, clientY: number) {
+    const rect = containerRef.current!.getBoundingClientRect();
+    const localX = clientX - rect.left;
+    const localY = clientY - rect.top;
+    const framePixelX = (localX - offsetX) - frame.x * scale;
+    const framePixelY = (localY - offsetY) - frame.y * scale;
+    return {
+      localX,
+      localY,
+      rel_x: Math.max(0, Math.min(1, framePixelX / (frame.width  * scale))),
+      rel_y: Math.max(0, Math.min(1, framePixelY / (frame.height * scale))),
+    };
+  }
+
+  function sendScroll(rel_x: number, rel_y: number, delta_y: number) {
+    if (!delta_y) return;
+    flushKeyboard();
+    sendAction({
+      frame_id: frame.id,
+      type: "scroll",
+      delta_y,
+      rel_x,
+      rel_y,
+      monitor_width: monitor.width,
+      monitor_height: monitor.height,
+    });
+  }
+
+  scrollMathRef.current = { clientToRel, sendScroll };
+
   // ── Tap-to-click ───────────────────────────────────────────────────────────
   function handleVideoTap(e: React.MouseEvent<HTMLDivElement>) {
-    const rect = containerRef.current!.getBoundingClientRect();
-    const tapX  = e.clientX - rect.left;
-    const tapY  = e.clientY - rect.top;
-    const framePixelX = (tapX - offsetX) - frame.x * scale;
-    const framePixelY = (tapY - offsetY) - frame.y * scale;
-    const rel_x = Math.max(0, Math.min(1, framePixelX / (frame.width  * scale)));
-    const rel_y = Math.max(0, Math.min(1, framePixelY / (frame.height * scale)));
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    flushKeyboard();
+    const { localX, localY, rel_x, rel_y } = clientToRel(e.clientX, e.clientY);
     const button = clickMode === "right" ? "right" : "left";
     const clicks = clickMode === "double" ? 2 : 1;
     sendAction({ frame_id: frame.id, type: "mouse_click", button, clicks, rel_x, rel_y,
       monitor_width: monitor.width, monitor_height: monitor.height });
-    setClickFeedback({ x: tapX, y: tapY });
+    setClickFeedback({ x: localX, y: localY });
     setTimeout(() => setClickFeedback(null), 600);
   }
+
+  // Native non-passive listeners — React's onWheel/onTouchMove are passive and
+  // can't call preventDefault (browser warning + page may scroll instead).
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    let pending = 0;
+    let pendingRel = { rel_x: 0.5, rel_y: 0.5 };
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushScroll = () => {
+      flushTimer = null;
+      if (!pending) return;
+      const dy = pending;
+      pending = 0;
+      scrollMathRef.current.sendScroll(pendingRel.rel_x, pendingRel.rel_y, dy);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const { rel_x, rel_y } = scrollMathRef.current.clientToRel(e.clientX, e.clientY);
+      pendingRel = { rel_x, rel_y };
+      const steps = Math.max(1, Math.min(6, Math.round(Math.abs(e.deltaY) / 80) || 1));
+      pending += e.deltaY > 0 ? -steps : steps;
+      if (!flushTimer) flushTimer = setTimeout(flushScroll, 50);
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      touchScrollRef.current = { y: e.touches[0].clientY, scrolled: false };
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const state = touchScrollRef.current;
+      if (!state || e.touches.length !== 1) return;
+      const y = e.touches[0].clientY;
+      const dy = state.y - y;
+      if (Math.abs(dy) < 18) return;
+      e.preventDefault();
+      state.scrolled = true;
+      suppressClickRef.current = true;
+      const { rel_x, rel_y } = scrollMathRef.current.clientToRel(
+        e.touches[0].clientX, e.touches[0].clientY,
+      );
+      pendingRel = { rel_x, rel_y };
+      const steps = Math.max(1, Math.min(4, Math.round(Math.abs(dy) / 28)));
+      pending += dy > 0 ? steps : -steps;
+      state.y = y;
+      if (!flushTimer) flushTimer = setTimeout(flushScroll, 50);
+    };
+
+    const onTouchEnd = () => {
+      touchScrollRef.current = null;
+      if (flushTimer) { clearTimeout(flushTimer); flushScroll(); }
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: false });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd);
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      if (flushTimer) clearTimeout(flushTimer);
+    };
+  }, []);
 
   // ── Text input actions ─────────────────────────────────────────────────────
   /** Insert <KEY>NAME</KEY> at cursor position, keep keyboard open. */
@@ -139,6 +247,7 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
 
   function doSend() {
     if (!text.trim()) return;
+    flushKeyboard();
     const re = /<KEY>(.*?)<\/KEY>/gi;
     let last = 0, m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) {
@@ -148,6 +257,11 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
     }
     if (last < text.length) sendAction({ frame_id: frame.id, type: "type_text", text: text.slice(last) });
     setText("");
+  }
+
+  function sendImmediate(action: Record<string, unknown>) {
+    flushKeyboard();
+    sendAction(action);
   }
 
   return (
@@ -234,7 +348,7 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
         </div>
       </div>
 
-      {/* Cropped video — tap to click */}
+      {/* Cropped video — tap to click, wheel/swipe to scroll */}
       <div
         ref={containerRef}
         onClick={handleVideoTap}
@@ -244,6 +358,7 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
           position: "relative", cursor: "crosshair", background: "#000",
           display: "flex", alignItems: "center", justifyContent: "center",
           userSelect: "none", WebkitUserSelect: "none",
+          touchAction: "none",
         }}
       >
         {/* Inner viewport — clips exactly to the frame region, no more */}
@@ -281,12 +396,12 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
 
         {/* Desktop switcher */}
         <div style={{ display: "flex", gap: 6 }}>
-          <ActionIcon variant="default" onMouseDown={(e) => e.preventDefault()} onClick={() => sendAction({ type: "key_combo", keys: ["win", "ctrl", "left"] })} title="Previous desktop">
+          <ActionIcon variant="default" onMouseDown={(e) => e.preventDefault()} onClick={() => sendImmediate({ type: "key_combo", keys: ["win", "ctrl", "left"] })} title="Previous desktop">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M15 10l-4 4-4-4"/>
             </svg>
           </ActionIcon>
-          <ActionIcon variant="default" onMouseDown={(e) => e.preventDefault()} onClick={() => sendAction({ type: "key_combo", keys: ["win", "ctrl", "right"] })} title="Next desktop">
+          <ActionIcon variant="default" onMouseDown={(e) => e.preventDefault()} onClick={() => sendImmediate({ type: "key_combo", keys: ["win", "ctrl", "right"] })} title="Next desktop">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M11 10l4 4-4 4"/>
             </svg>
@@ -299,7 +414,7 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
             <Button.Group key={c.id}>
               <Button
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => sendAction({ type: "key_combo", keys: c.keys })}
+                onClick={() => sendImmediate({ type: "key_combo", keys: c.keys })}
                 title={(c.keys ?? []).join("+")}
                 size="compact-xs"
                 variant="default"
@@ -385,7 +500,7 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
             rows={3}
             autosize={false}
             style={{ flex: 1 }}
-            placeholder={"Type text… or tap a key chip to insert <KEY>ENTER</KEY>"}
+            placeholder={"Commands / paste… (type on the video to type remotely)"}
             value={text}
             onChange={(e) => setText(e.currentTarget.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); doSend(); } }}

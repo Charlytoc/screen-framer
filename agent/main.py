@@ -134,12 +134,23 @@ def handle_action(msg: dict, saved_frames: dict):
         flash_click(x, y)
 
     elif action_type == "scroll":
-        if frame:
-            rel_x   = msg.get("rel_x", 0.5)
-            rel_y   = msg.get("rel_y", 0.5)
-            delta_y = msg.get("delta_y", 0)
-            x, y    = resolve_coords(frame, rel_x, rel_y)
-            pyautogui.scroll(int(delta_y), x=x, y=y)
+        rel_x   = msg.get("rel_x", 0.5)
+        rel_y   = msg.get("rel_y", 0.5)
+        delta_y = int(msg.get("delta_y", 0) or 0)
+        if not delta_y:
+            print("[agent] scroll ignored: delta_y=0")
+            return
+        # Prefer real observation-frame geometry; __main__ / unknown → monitor pixels.
+        if frame and all(k in frame for k in ("x", "y", "width", "height")):
+            x, y = resolve_coords(frame, rel_x, rel_y)
+        elif msg.get("monitor_width") and msg.get("monitor_height"):
+            x = int(rel_x * msg["monitor_width"])
+            y = int(rel_y * msg["monitor_height"])
+        else:
+            print(f"[agent] scroll ignored: no coords (frame_id={frame_id!r})")
+            return
+        print(f"[agent] scroll delta_y={delta_y} at ({x}, {y})")
+        pyautogui.scroll(delta_y, x=x, y=y)
 
 
 # ── WebRTC helpers ─────────────────────────────────────────────────────────────
@@ -190,6 +201,15 @@ async def run():
                 print("[agent] Connected. Waiting for browser client …")
                 saved_frames: dict = {}
 
+                async def refresh_frames():
+                    nonlocal saved_frames
+                    async with httpx.AsyncClient() as c:
+                        try:
+                            r = await c.get(f"{SERVER_URL}/frames")
+                            saved_frames = {f["id"]: f for f in r.json()}
+                        except Exception:
+                            pass
+
                 async for raw in ws:
                     msg  = json.loads(raw)
                     kind = msg.get("type")
@@ -235,12 +255,11 @@ async def run():
 
                     # ── Input actions ──────────────────────────────────────────
                     elif kind == "action":
-                        async with httpx.AsyncClient() as c:
-                            try:
-                                r = await c.get(f"{SERVER_URL}/frames")
-                                saved_frames = {f["id"]: f for f in r.json()}
-                            except Exception:
-                                pass
+                        # Refresh frame registry only when we need a frame we don't have.
+                        # (Avoids GET /frames on every wheel tick / keypress.)
+                        fid = msg.get("frame_id")
+                        if fid and fid != "__main__" and fid not in saved_frames:
+                            await refresh_frames()
                         handle_action(msg, saved_frames)
 
                     # ── Monitor switch ─────────────────────────────────────────
