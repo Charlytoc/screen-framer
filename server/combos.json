@@ -40,5 +40,13 @@
       "z"
     ],
     "id": "a612fa14"
+  },
+  {
+    "name": "Change cursor mode",
+    "keys": [
+      "shift",
+      "tab"
+    ],
+    "id": "0b1251eb"
   }
 ]

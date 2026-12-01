@@ -3,6 +3,10 @@
  * VideoStream
  * Shows the live WebRTC feed. In "draw" mode the user adjusts 4 edge handles
  * (iOS-style crop UI) to define a frame region, then taps "Save region".
+ *
+ * On a phone, one finger taps and scrolls the remote desktop. Two fingers
+ * pinch-zoom and drag the main view only. Click and scroll math follow that
+ * zoom, so a tap still lands on the pixel under the finger.
  */
 import { useEffect, useRef, useState } from "react";
 import type { MonitorInfo } from "@/lib/types";
@@ -22,6 +26,22 @@ interface Props {
 }
 
 const HANDLE = 36; // px — touch target size for each edge handle
+const MIN_SCALE = 1;
+const MAX_SCALE = 4;
+
+interface View { scale: number; panX: number; panY: number }
+
+/** Keep the scaled picture covering the container, between 1× and 4×. */
+function clampView(scale: number, panX: number, panY: number, w: number, h: number): View {
+  const s = Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
+  const maxX = ((s - 1) * w) / 2;
+  const maxY = ((s - 1) * h) / 2;
+  return {
+    scale: s,
+    panX: Math.min(maxX, Math.max(-maxX, panX)),
+    panY: Math.min(maxY, Math.max(-maxY, panY)),
+  };
+}
 
 export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction, remoteKeyboard = true }: Props) {
   const videoRef     = useRef<HTMLVideoElement>(null);
@@ -35,19 +55,28 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
   });
   const suppressClickRef = useRef(false);
   const touchScrollRef   = useRef<{ y: number } | null>(null);
+  const viewRef          = useRef<View>({ scale: 1, panX: 0, panY: 0 });
+  const [view, setView]  = useState<View>({ scale: 1, panX: 0, panY: 0 });
   const scrollApiRef     = useRef({
     drawMode: false,
     sendScroll: (_x: number, _y: number, _dy: number) => {},
     moveEdge:   (_x: number, _y: number) => {},
+    emitClick:  (_x: number, _y: number) => {},
   });
 
   useEffect(() => {
     if (videoRef.current && stream) videoRef.current.srcObject = stream;
   }, [stream]);
 
-  // Reset crop to a centered default whenever draw mode is entered
+  // Reset crop to a centered default whenever draw mode is entered.
+  // Zoom is for watching only — the crop handles sit on the unscaled picture.
   useEffect(() => {
-    if (drawMode) setCrop({ x1: 0.1, y1: 0.1, x2: 0.9, y2: 0.9 });
+    if (!drawMode) return;
+    setCrop({ x1: 0.1, y1: 0.1, x2: 0.9, y2: 0.9 });
+    if (viewRef.current.scale === 1 && viewRef.current.panX === 0 && viewRef.current.panY === 0) return;
+    const next = { scale: 1, panX: 0, panY: 0 };
+    viewRef.current = next;
+    setView(next);
   }, [drawMode]);
 
   function clientFrac(clientX: number, clientY: number) {
@@ -58,20 +87,27 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
     };
   }
 
-  /** Map container point → monitor-relative [0,1], accounting for letterboxing. */
+  /**
+   * Map a screen point → monitor-relative [0,1].
+   * Undo pinch pan/scale first (transform is translate then scale around the
+   * center), then account for object-fit letterboxing.
+   */
   function clientToMonitorRel(clientX: number, clientY: number) {
     if (!monitor) return { rel_x: 0.5, rel_y: 0.5 };
     const rect = containerRef.current!.getBoundingClientRect();
-    const tapX = clientX - rect.left;
-    const tapY = clientY - rect.top;
+    const { scale, panX, panY } = viewRef.current;
+    const cx = rect.width / 2;
+    const cy = rect.height / 2;
+    const localX = (clientX - rect.left - panX - cx) / scale + cx;
+    const localY = (clientY - rect.top  - panY - cy) / scale + cy;
     const monAspect = monitor.width / monitor.height;
     const conAspect = rect.width / rect.height;
     let lx = 0, ly = 0, lw = 1, lh = 1;
     if (conAspect > monAspect) { lw = monAspect / conAspect; lx = (1 - lw) / 2; }
     else                       { lh = conAspect / monAspect; ly = (1 - lh) / 2; }
     return {
-      rel_x: Math.max(0, Math.min(1, (tapX / rect.width  - lx) / lw)),
-      rel_y: Math.max(0, Math.min(1, (tapY / rect.height - ly) / lh)),
+      rel_x: Math.max(0, Math.min(1, (localX / rect.width  - lx) / lw)),
+      rel_y: Math.max(0, Math.min(1, (localY / rect.height - ly) / lh)),
     };
   }
 
@@ -100,7 +136,17 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
     });
   }
 
-  scrollApiRef.current = { drawMode, sendScroll, moveEdge };
+  function emitClick(clientX: number, clientY: number) {
+    if (drawMode || !sendAction || !monitor) return;
+    flushKeyboard();
+    const { rel_x, rel_y } = clientToMonitorRel(clientX, clientY);
+    sendAction({
+      type: "mouse_click", rel_x, rel_y, button: "left", clicks: 1,
+      monitor_width: monitor.width, monitor_height: monitor.height,
+    });
+  }
+
+  scrollApiRef.current = { drawMode, sendScroll, moveEdge, emitClick };
 
   function confirmCrop() {
     if (!monitor) return;
@@ -129,17 +175,17 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
   // ── Tap-to-click (normal mode) ──────────────────────────────────────────────
 
   function handleTap(e: React.MouseEvent<HTMLDivElement>) {
-    if (drawMode || !sendAction || !monitor) return;
     if (suppressClickRef.current) {
       suppressClickRef.current = false;
       return;
     }
-    flushKeyboard();
-    const { rel_x, rel_y } = clientToMonitorRel(e.clientX, e.clientY);
-    sendAction({
-      type: "mouse_click", rel_x, rel_y, button: "left", clicks: 1,
-      monitor_width: monitor.width, monitor_height: monitor.height,
-    });
+    emitClick(e.clientX, e.clientY);
+  }
+
+  function resetView() {
+    const next = { scale: 1, panX: 0, panY: 0 };
+    viewRef.current = next;
+    setView(next);
   }
 
   // Native non-passive listeners (React onWheel/onTouchMove are passive).
@@ -149,6 +195,17 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
     let pending = 0;
     let pendingXY = { x: 0, y: 0 };
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let clickTimer: ReturnType<typeof setTimeout> | null = null;
+    let gesture: "none" | "tap" | "scroll" | "pinch" = "none";
+    let lastTap: { x: number; y: number; t: number } | null = null;
+    let pinch: {
+      startDist: number;
+      startMidX: number;
+      startMidY: number;
+      startScale: number;
+      startPanX: number;
+      startPanY: number;
+    } | null = null;
 
     const flushScroll = () => {
       flushTimer = null;
@@ -156,6 +213,12 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
       const dy = pending;
       pending = 0;
       scrollApiRef.current.sendScroll(pendingXY.x, pendingXY.y, dy);
+    };
+
+    const cancelPendingClick = () => {
+      if (!clickTimer) return;
+      clearTimeout(clickTimer);
+      clickTimer = null;
     };
 
     const onWheel = (e: WheelEvent) => {
@@ -167,18 +230,91 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
       if (!flushTimer) flushTimer = setTimeout(flushScroll, 50);
     };
 
+    const beginPinch = (e: TouchEvent) => {
+      if (e.touches.length < 2) return;
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      pending = 0;
+      gesture = "pinch";
+      suppressClickRef.current = true;
+      touchScrollRef.current = null;
+      cancelPendingClick();
+      lastTap = null;
+      const rect = el.getBoundingClientRect();
+      const a = e.touches[0];
+      const b = e.touches[1];
+      const dist = Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+      const v = viewRef.current;
+      pinch = {
+        startDist: Math.max(dist, 1),
+        startMidX: (a.clientX + b.clientX) / 2 - rect.left,
+        startMidY: (a.clientY + b.clientY) / 2 - rect.top,
+        startScale: v.scale,
+        startPanX: v.panX,
+        startPanY: v.panY,
+      };
+    };
+
+    // Zoom around the midpoint between the two fingers, and follow that
+    // midpoint so a two-finger drag pans the zoomed picture.
+    const movePinch = (e: TouchEvent) => {
+      if (!pinch || e.touches.length < 2) return;
+      const rect = el.getBoundingClientRect();
+      const a = e.touches[0];
+      const b = e.touches[1];
+      const dist = Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+      const midX = (a.clientX + b.clientX) / 2 - rect.left;
+      const midY = (a.clientY + b.clientY) / 2 - rect.top;
+      const scale = pinch.startScale * (dist / pinch.startDist);
+      const cx = rect.width / 2;
+      const cy = rect.height / 2;
+      const localDx = (pinch.startMidX - pinch.startPanX - cx) / pinch.startScale;
+      const localDy = (pinch.startMidY - pinch.startPanY - cy) / pinch.startScale;
+      const next = clampView(
+        scale,
+        midX - cx - localDx * scale,
+        midY - cy - localDy * scale,
+        rect.width,
+        rect.height,
+      );
+      viewRef.current = next;
+      setView(next);
+    };
+
     const onTouchStart = (e: TouchEvent) => {
       if (scrollApiRef.current.drawMode) return;
-      if (e.touches.length !== 1) return;
+      const node = e.target as Node | null;
+      const target = node instanceof Element ? node : node?.parentElement ?? null;
+      if (target?.closest("[data-fit]")) {
+        cancelPendingClick();
+        lastTap = null;
+        return;
+      }
+      if (e.touches.length >= 2) {
+        beginPinch(e);
+        return;
+      }
+      if (gesture === "pinch") return;
+      cancelPendingClick();
+      gesture = "tap";
       touchScrollRef.current = { y: e.touches[0].clientY };
     };
 
     const onTouchMove = (e: TouchEvent) => {
       if (scrollApiRef.current.drawMode) {
-        if (activeEdge.current) {
+        if (activeEdge.current && e.touches.length >= 1) {
           e.preventDefault();
           scrollApiRef.current.moveEdge(e.touches[0].clientX, e.touches[0].clientY);
         }
+        return;
+      }
+      if (e.touches.length >= 2) {
+        if (gesture !== "pinch") beginPinch(e);
+        e.preventDefault();
+        movePinch(e);
+        return;
+      }
+      if (gesture === "pinch") {
+        e.preventDefault();
         return;
       }
       const state = touchScrollRef.current;
@@ -187,6 +323,8 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
       const dy = state.y - y;
       if (Math.abs(dy) < 18) return;
       e.preventDefault();
+      gesture = "scroll";
+      lastTap = null;
       suppressClickRef.current = true;
       pendingXY = { x: e.touches[0].clientX, y: e.touches[0].clientY };
       const steps = Math.max(1, Math.min(4, Math.round(Math.abs(dy) / 28)));
@@ -195,22 +333,93 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
       if (!flushTimer) flushTimer = setTimeout(flushScroll, 50);
     };
 
-    const onTouchEnd = () => {
+    const onTouchEnd = (e: TouchEvent) => {
+      if (scrollApiRef.current.drawMode) {
+        touchScrollRef.current = null;
+        activeEdge.current = null;
+        return;
+      }
+      if (e.touches.length >= 2) return;
+      if (e.touches.length === 1) {
+        pinch = null;
+        return;
+      }
+
+      const finished = gesture;
+      gesture = "none";
+      pinch = null;
       touchScrollRef.current = null;
       activeEdge.current = null;
       if (flushTimer) { clearTimeout(flushTimer); flushScroll(); }
+
+      if (finished === "scroll" || finished === "pinch") {
+        suppressClickRef.current = true;
+        lastTap = null;
+        return;
+      }
+      if (finished !== "tap") return;
+
+      const t = e.changedTouches[0];
+      if (!t || viewRef.current.scale <= 1.02) {
+        lastTap = null;
+        return;
+      }
+
+      // While zoomed, hold the click briefly so a second tap can fit the
+      // picture instead of clicking the remote desktop.
+      suppressClickRef.current = true;
+      const now = performance.now();
+      if (
+        lastTap &&
+        now - lastTap.t < 320 &&
+        Math.hypot(t.clientX - lastTap.x, t.clientY - lastTap.y) < 36
+      ) {
+        lastTap = null;
+        const next = { scale: 1, panX: 0, panY: 0 };
+        viewRef.current = next;
+        setView(next);
+        return;
+      }
+      lastTap = { x: t.clientX, y: t.clientY, t: now };
+      const x = t.clientX;
+      const y = t.clientY;
+      clickTimer = setTimeout(() => {
+        clickTimer = null;
+        scrollApiRef.current.emitClick(x, y);
+      }, 280);
     };
+
+    const onTouchCancel = () => {
+      gesture = "none";
+      pinch = null;
+      touchScrollRef.current = null;
+      activeEdge.current = null;
+      lastTap = null;
+      cancelPendingClick();
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      pending = 0;
+      suppressClickRef.current = true;
+    };
+
+    const preventGesture = (e: Event) => e.preventDefault();
 
     el.addEventListener("wheel", onWheel, { passive: false });
     el.addEventListener("touchstart", onTouchStart, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: false });
     el.addEventListener("touchend", onTouchEnd);
+    el.addEventListener("touchcancel", onTouchCancel);
+    el.addEventListener("gesturestart", preventGesture, { passive: false });
+    el.addEventListener("gesturechange", preventGesture, { passive: false });
     return () => {
       el.removeEventListener("wheel", onWheel);
       el.removeEventListener("touchstart", onTouchStart);
       el.removeEventListener("touchmove", onTouchMove);
       el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchCancel);
+      el.removeEventListener("gesturestart", preventGesture);
+      el.removeEventListener("gesturechange", preventGesture);
       if (flushTimer) clearTimeout(flushTimer);
+      cancelPendingClick();
     };
   }, []);
 
@@ -244,8 +453,33 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
       <video
         ref={videoRef}
         autoPlay playsInline muted
-        style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }}
+        style={{
+          width: "100%", height: "100%", objectFit: "contain", display: "block",
+          // translate then scale, both around the center. clientToMonitorRel inverts this.
+          transform: drawMode || (view.scale === 1 && view.panX === 0 && view.panY === 0)
+            ? undefined
+            : `translate(${view.panX}px, ${view.panY}px) scale(${view.scale})`,
+          transformOrigin: "center center",
+        }}
       />
+
+      {!drawMode && view.scale > 1.02 && (
+        <button
+          type="button"
+          data-fit=""
+          title="Fit"
+          onClick={(e) => { e.stopPropagation(); resetView(); }}
+          style={{
+            position: "absolute", top: 10, right: 10, zIndex: 5,
+            padding: "6px 12px", borderRadius: 14,
+            border: "1px solid rgba(255,255,255,0.2)",
+            background: "rgba(0,0,0,0.55)", color: "#fff",
+            fontSize: 12, fontWeight: 600, cursor: "pointer",
+          }}
+        >
+          Fit
+        </button>
+      )}
 
       {!stream && (
         <div style={{

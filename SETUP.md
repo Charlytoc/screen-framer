@@ -75,7 +75,7 @@ It will look like `100.x.y.z`.
 
 **Run the app exactly as above** (no changes). Then open on your phone:
 ```
-http://100.x.y.z:3000
+http://100.x.y.z:9001
 ```
 
 That's it. The web app auto-detects the host IP, so API and WebSocket will automatically point to `100.x.y.z:8000`.
