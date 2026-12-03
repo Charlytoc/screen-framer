@@ -1,33 +1,26 @@
 "use client";
 /**
  * FrameCard
- * Shows a cropped section of the live stream for one Observation Frame.
+ * Shows a cropped section of the remote screen for one Observation Frame.
  *
  * CSS crop trick:
- *   The <video> is sized as if the full monitor were displayed at some scale,
+ *   The video or picture is sized as if the full monitor were displayed at some scale,
  *   then positioned so only the frame's region is visible through the overflow:hidden container.
  */
-import { useEffect, useRef } from "react";
 import { ActionIcon, Card, Group, Text } from "@mantine/core";
 import type { MonitorInfo, ObservationFrame } from "@/lib/types";
+import type { Screen } from "@/lib/useSignaling";
+import { ScreenMedia } from "./ScreenMedia";
 
 interface Props {
   frame:    ObservationFrame;
   monitor:  MonitorInfo;
-  stream:   MediaStream | null;
+  screen:   Screen;
   onSelect: () => void;
   onDelete: () => void;
 }
 
-export function FrameCard({ frame, monitor, stream, onSelect, onDelete }: Props) {
-  const videoRef = useRef<HTMLVideoElement>(null);
-
-  useEffect(() => {
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream;
-    }
-  }, [stream]);
-
+export function FrameCard({ frame, monitor, screen, onSelect, onDelete }: Props) {
   // Card display size (fixed width, proportional height)
   const cardW   = 200;
   const aspect  = frame.height / frame.width;
@@ -60,11 +53,8 @@ export function FrameCard({ frame, monitor, stream, onSelect, onDelete }: Props)
     >
       {/* Cropped video viewport */}
       <div style={{ width: cardW, height: cardH, overflow: "hidden", position: "relative" }}>
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted
+        <ScreenMedia
+          screen={screen}
           style={{
             position:  "absolute",
             width:     videoW,

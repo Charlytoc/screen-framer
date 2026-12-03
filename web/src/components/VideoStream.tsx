@@ -1,7 +1,7 @@
 "use client";
 /**
  * VideoStream
- * Shows the live WebRTC feed. In "draw" mode the user adjusts 4 edge handles
+ * Shows the remote screen (live video or the latest still picture). In "draw" mode the user adjusts 4 edge handles
  * (iOS-style crop UI) to define a frame region, then taps "Save region".
  *
  * On a phone, one finger taps and scrolls the remote desktop. Two fingers
@@ -11,18 +11,23 @@
 import { useEffect, useRef, useState } from "react";
 import type { MonitorInfo } from "@/lib/types";
 import { useRemoteKeyboard } from "@/lib/useRemoteKeyboard";
+import type { Screen } from "@/lib/useSignaling";
+import { RefreshIcon, ScreenMedia } from "./ScreenMedia";
 
 type Edge = "top" | "bottom" | "left" | "right";
 interface Crop { x1: number; y1: number; x2: number; y2: number }
 
 interface Props {
-  stream:      MediaStream | null;
+  screen:      Screen;
   monitor:     MonitorInfo | null;
   drawMode:    boolean;
   onFrameDraw: (rect: { x: number; y: number; width: number; height: number }) => void;
   sendAction?: (action: Record<string, unknown>) => void;
   /** Forward physical keys to the agent. Off while a FrameModal is open. */
   remoteKeyboard?: boolean;
+  /** Manual mode: show a refresh button that asks for a new picture. */
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }
 
 const HANDLE = 36; // px — touch target size for each edge handle
@@ -43,8 +48,7 @@ function clampView(scale: number, panX: number, panY: number, w: number, h: numb
   };
 }
 
-export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction, remoteKeyboard = true }: Props) {
-  const videoRef     = useRef<HTMLVideoElement>(null);
+export function VideoStream({ screen, monitor, drawMode, onFrameDraw, sendAction, remoteKeyboard = true, onRefresh, refreshing = false }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const activeEdge   = useRef<Edge | null>(null);
   const [crop, setCrop] = useState<Crop>({ x1: 0.1, y1: 0.1, x2: 0.9, y2: 0.9 });
@@ -63,10 +67,6 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
     moveEdge:   (_x: number, _y: number) => {},
     emitClick:  (_x: number, _y: number) => {},
   });
-
-  useEffect(() => {
-    if (videoRef.current && stream) videoRef.current.srcObject = stream;
-  }, [stream]);
 
   // Reset crop to a centered default whenever draw mode is entered.
   // Zoom is for watching only — the crop handles sit on the unscaled picture.
@@ -284,7 +284,7 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
       if (scrollApiRef.current.drawMode) return;
       const node = e.target as Node | null;
       const target = node instanceof Element ? node : node?.parentElement ?? null;
-      if (target?.closest("[data-fit]")) {
+      if (target?.closest("[data-overlay]")) {
         cancelPendingClick();
         lastTap = null;
         return;
@@ -450,9 +450,8 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
         touchAction: "none",
       }}
     >
-      <video
-        ref={videoRef}
-        autoPlay playsInline muted
+      <ScreenMedia
+        screen={screen}
         style={{
           width: "100%", height: "100%", objectFit: "contain", display: "block",
           // translate then scale, both around the center. clientToMonitorRel inverts this.
@@ -466,7 +465,7 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
       {!drawMode && view.scale > 1.02 && (
         <button
           type="button"
-          data-fit=""
+          data-overlay=""
           title="Fit"
           onClick={(e) => { e.stopPropagation(); resetView(); }}
           style={{
@@ -481,13 +480,31 @@ export function VideoStream({ stream, monitor, drawMode, onFrameDraw, sendAction
         </button>
       )}
 
-      {!stream && (
+      {onRefresh && !drawMode && (
+        <button
+          type="button"
+          data-overlay=""
+          title="Refresh screen"
+          onClick={(e) => { e.stopPropagation(); onRefresh(); }}
+          style={{
+            position: "absolute", right: 12, bottom: 12, zIndex: 5,
+            width: 44, height: 44, borderRadius: "50%",
+            display: "flex", alignItems: "center", justifyContent: "center",
+            border: "1px solid rgba(255,255,255,0.2)",
+            background: "rgba(0,0,0,0.6)", color: "#fff", cursor: "pointer",
+          }}
+        >
+          <RefreshIcon spinning={refreshing} />
+        </button>
+      )}
+
+      {!screen.stream && !screen.snapshot && (
         <div style={{
           position: "absolute", inset: 0,
           display: "flex", alignItems: "center", justifyContent: "center",
           color: "#666", fontSize: 14,
         }}>
-          Waiting for stream…
+          Waiting for screen…
         </div>
       )}
 

@@ -8,7 +8,7 @@
  * • Physical keyboard is forwarded live (unless focus is in the command box).
  * • Bottom toolbar: command textarea with inline <KEY>...</KEY> syntax + key chips.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ActionIcon,
   Button,
@@ -21,16 +21,21 @@ import {
 import type { MonitorInfo, ObservationFrame, KeyCombo } from "@/lib/types";
 import { getCombos, saveCombo, deleteCombo } from "@/lib/api";
 import { useRemoteKeyboard } from "@/lib/useRemoteKeyboard";
+import type { Screen } from "@/lib/useSignaling";
+import { RefreshIcon, ScreenMedia } from "./ScreenMedia";
 
 interface Props {
   frame:        ObservationFrame;
   allFrames:    ObservationFrame[];
   monitor:      MonitorInfo;
-  stream:       MediaStream | null;
+  screen:       Screen;
   sendAction:   (action: Record<string, unknown>) => void;
   onSwitch:     (frame: ObservationFrame) => void;
   onDelete:     (id: string) => void;
   onClose:      () => void;
+  /** Manual mode: ask for a new picture of the screen. */
+  onRefresh?:   () => void;
+  refreshing?:  boolean;
 }
 
 type ClickMode = "click" | "double" | "right";
@@ -43,8 +48,7 @@ const ALL_KEY_GROUPS = [
   ["f1","f2","f3","f4","f5","f6","f7","f8","f9","f10","f11","f12"],
 ];
 
-export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSwitch, onDelete, onClose }: Props) {
-  const videoElRef   = useRef<HTMLVideoElement | null>(null);
+export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSwitch, onDelete, onClose, onRefresh, refreshing = false }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const textareaRef  = useRef<HTMLTextAreaElement>(null);
   const [dim, setDim]             = useState({ w: 0, h: 0 });
@@ -63,15 +67,6 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
     clientToRel: (_x: number, _y: number) => ({ localX: 0, localY: 0, rel_x: 0.5, rel_y: 0.5 }),
     sendScroll:  (_rx: number, _ry: number, _dy: number) => {},
   });
-
-  const videoRef = useCallback((el: HTMLVideoElement | null) => {
-    videoElRef.current = el;
-    if (el && stream) el.srcObject = stream;
-  }, [stream]);
-
-  useEffect(() => {
-    if (videoElRef.current && stream) videoElRef.current.srcObject = stream;
-  }, [stream]);
 
   useEffect(() => { getCombos().then(setCombos); }, []);
 
@@ -277,6 +272,12 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
             ← Back
           </Button>
 
+          {onRefresh && (
+            <ActionIcon variant="default" onClick={onRefresh} title="Refresh screen">
+              <RefreshIcon spinning={refreshing} />
+            </ActionIcon>
+          )}
+
           <div style={{ flex: 1 }} />
 
           {/* Click mode */}
@@ -369,9 +370,8 @@ export function FrameModal({ frame, allFrames, monitor, stream, sendAction, onSw
           overflow: "hidden",
           flexShrink: 0,
         }}>
-          <video
-            ref={videoRef}
-            autoPlay playsInline muted
+          <ScreenMedia
+            screen={screen}
             style={{
               position: "absolute",
               width: videoW, height: videoH,

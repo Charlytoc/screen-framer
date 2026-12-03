@@ -21,7 +21,8 @@ import { FrameModal }   from "@/components/FrameModal";
 import type { MonitorInfo, ObservationFrame } from "@/lib/types";
 
 export default function Home() {
-  const { stream, status, sendAction } = useSignaling();
+  const { screen, status, sendAction, mode, setMode, refresh, refreshing } = useSignaling();
+  const onRefresh = mode === "manual" ? () => refresh() : undefined;
 
   const [monitors,      setMonitors]      = useState<MonitorInfo[]>([]);
   const [activeMonitor, setActiveMonitor] = useState<MonitorInfo | null>(null);
@@ -102,6 +103,16 @@ export default function Home() {
 
         <Box style={{ flex: 1 }} />
 
+        <Button
+          size="compact-sm"
+          variant={mode === "live" ? "light" : "default"}
+          color={mode === "live" ? "red" : undefined}
+          onClick={() => setMode(mode === "live" ? "manual" : "live")}
+          title={mode === "live" ? "Live video. Tap for manual refresh (less data)" : "Manual refresh. Tap for live video"}
+        >
+          {mode === "live" ? "● Live" : "Manual"}
+        </Button>
+
         {/* Desktop switcher — Win+Ctrl+←/→ */}
         <ActionIcon
           variant="default"
@@ -165,12 +176,14 @@ export default function Home() {
         {/* Video */}
         <Box style={{ flex: 1, minWidth: 0, minHeight: 0, position: "relative" }}>
           <VideoStream
-            stream={stream}
+            screen={screen}
             monitor={activeMonitor}
             drawMode={drawMode}
             onFrameDraw={handleFrameDraw}
             sendAction={sendAction}
             remoteKeyboard={!mainModalOpen && !expandedFrame}
+            onRefresh={onRefresh}
+            refreshing={refreshing}
           />
         </Box>
 
@@ -215,7 +228,7 @@ export default function Home() {
                         key={f.id}
                         frame={f}
                         monitor={activeMonitor}
-                        stream={stream}
+                        screen={screen}
                         onSelect={() => setExpandedFrame(f)}
                         onDelete={() => handleDeleteFrame(f.id)}
                       />
@@ -244,7 +257,7 @@ export default function Home() {
                         key={f.id}
                         frame={f}
                         monitor={activeMonitor}
-                        stream={stream}
+                        screen={screen}
                         onSelect={() => setExpandedFrame(f)}
                         onDelete={() => handleDeleteFrame(f.id)}
                       />
@@ -295,8 +308,10 @@ export default function Home() {
           frame={expandedFrame}
           allFrames={frames}
           monitor={activeMonitor}
-          stream={stream}
+          screen={screen}
           sendAction={sendAction}
+          onRefresh={onRefresh}
+          refreshing={refreshing}
           onSwitch={setExpandedFrame}
           onDelete={handleDeleteFrame}
           onClose={() => setExpandedFrame(null)}
@@ -319,8 +334,10 @@ export default function Home() {
             frame={mainFrame}
             allFrames={frames}
             monitor={activeMonitor}
-            stream={stream}
+            screen={screen}
             sendAction={sendAction}
+            onRefresh={onRefresh}
+            refreshing={refreshing}
             onSwitch={(f) => { setMainModalOpen(false); setExpandedFrame(f); }}
             onDelete={() => setMainModalOpen(false)}
             onClose={() => setMainModalOpen(false)}

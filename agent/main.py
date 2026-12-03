@@ -5,7 +5,9 @@ Captures the screen, streams it via WebRTC, and injects input actions.
 Run this on the HOST machine (not in Docker).
 """
 import asyncio
+import base64
 import fractions
+import io
 import json
 import time
 import threading
@@ -17,11 +19,14 @@ import pyautogui
 import websockets
 from aiortc import RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
 from av import VideoFrame
+from PIL import Image
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 SERVER_URL = "http://localhost:9000"
 SERVER_WS  = "ws://localhost:9000/ws/agent"
 FPS        = 8
+SNAPSHOT_QUALITY = 70
+REFRESH_DELAYS   = (0.4, 1.5)  # seconds after the last action
 CLOCK_RATE = 90000  # standard RTP clock rate for video
 
 
@@ -33,11 +38,13 @@ class ScreenTrack(VideoStreamTrack):
     def __init__(self, monitor_index: int = 1):
         super().__init__()
         self._sct = mss.mss()
+        self.monitor_index = monitor_index
         self._monitor = self._sct.monitors[monitor_index]
         self._start = time.monotonic()
         self._timestamp = 0
 
     def set_monitor(self, monitor_index: int):
+        self.monitor_index = monitor_index
         self._monitor = self._sct.monitors[monitor_index]
 
     async def recv(self) -> VideoFrame:
@@ -58,6 +65,16 @@ class ScreenTrack(VideoStreamTrack):
         frame.pts       = self._timestamp
         frame.time_base = fractions.Fraction(1, CLOCK_RATE)
         return frame
+
+
+# ── Still snapshots (manual refresh mode) ─────────────────────────────────────
+
+def grab_jpeg(monitor_index: int) -> bytes:
+    with mss.mss() as sct:
+        img = sct.grab(sct.monitors[monitor_index])
+    buf = io.BytesIO()
+    Image.frombytes("RGB", img.size, img.bgra, "raw", "BGRX").save(buf, "JPEG", quality=SNAPSHOT_QUALITY)
+    return buf.getvalue()
 
 
 # ── Click visual feedback ──────────────────────────────────────────────────────
@@ -200,6 +217,26 @@ async def run():
             async with websockets.connect(SERVER_WS) as ws:
                 print("[agent] Connected. Waiting for browser client …")
                 saved_frames: dict = {}
+                last_jpeg: bytes | None = None
+                refresh_task: asyncio.Task | None = None
+
+                async def send_snapshot(force: bool):
+                    nonlocal last_jpeg
+                    jpeg = await asyncio.to_thread(grab_jpeg, track.monitor_index)
+                    if jpeg == last_jpeg and not force:
+                        await ws.send(json.dumps({"type": "snapshot", "unchanged": True}))
+                        return
+                    last_jpeg = jpeg
+                    await ws.send(json.dumps({
+                        "type": "snapshot",
+                        "data": base64.b64encode(jpeg).decode("ascii"),
+                    }))
+
+                async def refresh_after_action():
+                    await asyncio.sleep(REFRESH_DELAYS[0])
+                    await send_snapshot(False)
+                    await asyncio.sleep(REFRESH_DELAYS[1] - REFRESH_DELAYS[0])
+                    await send_snapshot(False)
 
                 async def refresh_frames():
                     nonlocal saved_frames
@@ -261,6 +298,21 @@ async def run():
                         if fid and fid != "__main__" and fid not in saved_frames:
                             await refresh_frames()
                         handle_action(msg, saved_frames)
+                        if msg.get("refresh"):
+                            if refresh_task:
+                                refresh_task.cancel()
+                            refresh_task = asyncio.create_task(refresh_after_action())
+
+                    # ── Still snapshot request (manual refresh mode) ───────────
+                    elif kind == "snapshot":
+                        await send_snapshot(bool(msg.get("force")))
+
+                    # ── Browser left live mode ─────────────────────────────────
+                    elif kind == "stop_stream":
+                        if pc:
+                            await pc.close()
+                            pc = None
+                        print("[agent] Live stream stopped")
 
                     # ── Monitor switch ─────────────────────────────────────────
                     elif kind == "set_monitor":

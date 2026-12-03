@@ -14,3 +14,7 @@ body {
 * {
   box-sizing: border-box;
 }
+
+@keyframes screen-use-spin {
+  to { transform: rotate(360deg); }
+}
