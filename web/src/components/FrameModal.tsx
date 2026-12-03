@@ -4,7 +4,9 @@
  *
  * • The cropped video fills as much of the screen as possible.
  * • Tapping the video sends a mouse_click at that relative position.
- * • Wheel / trackpad / vertical swipe sends scroll.
+ * • Two fingers pinch-zoom the picture. Fit puts it back.
+ * • Wheel, trackpad, and a vertical swipe scroll the computer.
+ * • The corner stick scrolls the computer up, down, left, and right.
  * • Physical keyboard is forwarded live (unless focus is in the command box).
  * • Bottom toolbar: command textarea with inline <KEY>...</KEY> syntax + key chips.
  */
@@ -23,6 +25,32 @@ import { getCombos, saveCombo, deleteCombo } from "@/lib/api";
 import { useRemoteKeyboard } from "@/lib/useRemoteKeyboard";
 import type { Screen } from "@/lib/useSignaling";
 import { RefreshIcon, ScreenMedia } from "./ScreenMedia";
+import { ScrollStick } from "./ScrollStick";
+
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 4;
+
+interface View { scale: number; panX: number; panY: number }
+
+/** Keep the zoomed frame picture on screen, between 1× and 4×. */
+function clampFrameView(
+  scale: number, panX: number, panY: number,
+  viewW: number, viewH: number,
+  contentW: number, contentH: number,
+): View {
+  const s = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, scale));
+  const limit = (content: number, view: number) => {
+    const overflow = content * s - view;
+    return overflow > 0 ? overflow / 2 : 0;
+  };
+  const maxX = limit(contentW, viewW);
+  const maxY = limit(contentH, viewH);
+  return {
+    scale: s,
+    panX: Math.min(maxX, Math.max(-maxX, panX)),
+    panY: Math.min(maxY, Math.max(-maxY, panY)),
+  };
+}
 
 interface Props {
   frame:        ObservationFrame;
@@ -50,7 +78,10 @@ const ALL_KEY_GROUPS = [
 
 export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSwitch, onDelete, onClose, onRefresh, refreshing = false }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const frameBoxRef  = useRef<HTMLDivElement>(null);
   const textareaRef  = useRef<HTMLTextAreaElement>(null);
+  const viewRef      = useRef<View>({ scale: 1, panX: 0, panY: 0 });
+  const [view, setView] = useState<View>({ scale: 1, panX: 0, panY: 0 });
   const [dim, setDim]             = useState({ w: 0, h: 0 });
   const [clickMode, setClickMode] = useState<ClickMode>("click");
   const [text, setText]           = useState("");
@@ -69,6 +100,12 @@ export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSw
   });
 
   useEffect(() => { getCombos().then(setCombos); }, []);
+
+  useEffect(() => {
+    const next = { scale: 1, panX: 0, panY: 0 };
+    viewRef.current = next;
+    setView(next);
+  }, [frame.id]);
 
   const { flushKeyboard } = useRemoteKeyboard({ frameId: frame.id, sendAction });
 
@@ -93,24 +130,31 @@ export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSw
 
   function clientToRel(clientX: number, clientY: number) {
     const rect = containerRef.current!.getBoundingClientRect();
-    const localX = clientX - rect.left;
-    const localY = clientY - rect.top;
+    const { scale: zoom, panX, panY } = viewRef.current;
+    const cx = rect.width / 2;
+    const cy = rect.height / 2;
+    const tapX = clientX - rect.left;
+    const tapY = clientY - rect.top;
+    // Undo translate-then-scale around the center before the crop math.
+    const localX = (tapX - panX - cx) / zoom + cx;
+    const localY = (tapY - panY - cy) / zoom + cy;
     const framePixelX = (localX - offsetX) - frame.x * scale;
     const framePixelY = (localY - offsetY) - frame.y * scale;
     return {
-      localX,
-      localY,
+      localX: tapX,
+      localY: tapY,
       rel_x: Math.max(0, Math.min(1, framePixelX / (frame.width  * scale))),
       rel_y: Math.max(0, Math.min(1, framePixelY / (frame.height * scale))),
     };
   }
 
-  function sendScroll(rel_x: number, rel_y: number, delta_y: number) {
-    if (!delta_y) return;
+  function sendScroll(rel_x: number, rel_y: number, delta_y: number, delta_x = 0) {
+    if (!delta_y && !delta_x) return;
     flushKeyboard();
     sendAction({
       frame_id: frame.id,
       type: "scroll",
+      delta_x,
       delta_y,
       rel_x,
       rel_y,
@@ -119,10 +163,26 @@ export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSw
     });
   }
 
+  function sendStickScroll(deltaX: number, deltaY: number) {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const { rel_x, rel_y } = clientToRel(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    sendScroll(rel_x, rel_y, deltaY, deltaX);
+  }
+
+  function resetView() {
+    const next = { scale: 1, panX: 0, panY: 0 };
+    viewRef.current = next;
+    setView(next);
+  }
+
   scrollMathRef.current = { clientToRel, sendScroll };
 
   // ── Tap-to-click ───────────────────────────────────────────────────────────
   function handleVideoTap(e: React.MouseEvent<HTMLDivElement>) {
+    const node = e.target as Node;
+    const target = node instanceof Element ? node : node.parentElement;
+    if (target?.closest("[data-overlay]")) return;
     if (suppressClickRef.current) {
       suppressClickRef.current = false;
       return;
@@ -145,6 +205,15 @@ export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSw
     let pending = 0;
     let pendingRel = { rel_x: 0.5, rel_y: 0.5 };
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let gesture: "none" | "tap" | "scroll" | "pinch" = "none";
+    let pinch: {
+      startDist: number;
+      startMidX: number;
+      startMidY: number;
+      startScale: number;
+      startPanX: number;
+      startPanY: number;
+    } | null = null;
 
     const flushScroll = () => {
       flushTimer = null;
@@ -163,18 +232,91 @@ export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSw
       if (!flushTimer) flushTimer = setTimeout(flushScroll, 50);
     };
 
+    const overlayTarget = (e: TouchEvent) => {
+      const node = e.target as Node | null;
+      const target = node instanceof Element ? node : node?.parentElement ?? null;
+      return Boolean(target?.closest("[data-overlay]"));
+    };
+
+    const beginPinch = (e: TouchEvent) => {
+      if (e.touches.length < 2) return;
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      pending = 0;
+      gesture = "pinch";
+      suppressClickRef.current = true;
+      touchScrollRef.current = null;
+      const rect = el.getBoundingClientRect();
+      const a = e.touches[0];
+      const b = e.touches[1];
+      const dist = Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+      const v = viewRef.current;
+      pinch = {
+        startDist: Math.max(dist, 1),
+        startMidX: (a.clientX + b.clientX) / 2 - rect.left,
+        startMidY: (a.clientY + b.clientY) / 2 - rect.top,
+        startScale: v.scale,
+        startPanX: v.panX,
+        startPanY: v.panY,
+      };
+    };
+
+    const movePinch = (e: TouchEvent) => {
+      if (!pinch || e.touches.length < 2) return;
+      const rect = el.getBoundingClientRect();
+      const a = e.touches[0];
+      const b = e.touches[1];
+      const dist = Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+      const midX = (a.clientX + b.clientX) / 2 - rect.left;
+      const midY = (a.clientY + b.clientY) / 2 - rect.top;
+      const scale = pinch.startScale * (dist / pinch.startDist);
+      const cx = rect.width / 2;
+      const cy = rect.height / 2;
+      const localDx = (pinch.startMidX - pinch.startPanX - cx) / pinch.startScale;
+      const localDy = (pinch.startMidY - pinch.startPanY - cy) / pinch.startScale;
+      const box = frameBoxRef.current;
+      const next = clampFrameView(
+        scale,
+        midX - cx - localDx * scale,
+        midY - cy - localDy * scale,
+        rect.width,
+        rect.height,
+        box?.offsetWidth || rect.width,
+        box?.offsetHeight || rect.height,
+      );
+      viewRef.current = next;
+      setView(next);
+    };
+
     const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length !== 1) return;
+      if (overlayTarget(e)) return;
+      if (e.touches.length >= 2) {
+        beginPinch(e);
+        return;
+      }
+      if (gesture === "pinch") return;
+      gesture = "tap";
       touchScrollRef.current = { y: e.touches[0].clientY, scrolled: false };
     };
 
     const onTouchMove = (e: TouchEvent) => {
+      if (overlayTarget(e) && gesture !== "pinch") return;
+      if (e.touches.length >= 2) {
+        if (gesture !== "pinch") beginPinch(e);
+        e.preventDefault();
+        movePinch(e);
+        return;
+      }
+      if (gesture === "pinch") {
+        e.preventDefault();
+        return;
+      }
       const state = touchScrollRef.current;
       if (!state || e.touches.length !== 1) return;
       const y = e.touches[0].clientY;
       const dy = state.y - y;
       if (Math.abs(dy) < 18) return;
       e.preventDefault();
+      gesture = "scroll";
       state.scrolled = true;
       suppressClickRef.current = true;
       const { rel_x, rel_y } = scrollMathRef.current.clientToRel(
@@ -187,20 +329,46 @@ export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSw
       if (!flushTimer) flushTimer = setTimeout(flushScroll, 50);
     };
 
-    const onTouchEnd = () => {
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length >= 2) return;
+      if (e.touches.length === 1) {
+        pinch = null;
+        return;
+      }
+      const finished = gesture;
+      gesture = "none";
+      pinch = null;
       touchScrollRef.current = null;
       if (flushTimer) { clearTimeout(flushTimer); flushScroll(); }
+      if (finished === "scroll" || finished === "pinch") suppressClickRef.current = true;
     };
+
+    const onTouchCancel = () => {
+      gesture = "none";
+      pinch = null;
+      touchScrollRef.current = null;
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      pending = 0;
+      suppressClickRef.current = true;
+    };
+
+    const preventGesture = (e: Event) => e.preventDefault();
 
     el.addEventListener("wheel", onWheel, { passive: false });
     el.addEventListener("touchstart", onTouchStart, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: false });
     el.addEventListener("touchend", onTouchEnd);
+    el.addEventListener("touchcancel", onTouchCancel);
+    el.addEventListener("gesturestart", preventGesture, { passive: false });
+    el.addEventListener("gesturechange", preventGesture, { passive: false });
     return () => {
       el.removeEventListener("wheel", onWheel);
       el.removeEventListener("touchstart", onTouchStart);
       el.removeEventListener("touchmove", onTouchMove);
       el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchCancel);
+      el.removeEventListener("gesturestart", preventGesture);
+      el.removeEventListener("gesturechange", preventGesture);
       if (flushTimer) clearTimeout(flushTimer);
     };
   }, []);
@@ -349,7 +517,7 @@ export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSw
         </div>
       </div>
 
-      {/* Cropped video — tap to click, wheel/swipe to scroll */}
+      {/* Cropped video — tap to click, pinch to zoom, swipe to scroll */}
       <div
         ref={containerRef}
         onClick={handleVideoTap}
@@ -358,18 +526,26 @@ export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSw
           flex: 1, minHeight: 0,
           position: "relative", cursor: "crosshair", background: "#000",
           display: "flex", alignItems: "center", justifyContent: "center",
+          overflow: "hidden",
           userSelect: "none", WebkitUserSelect: "none",
           touchAction: "none",
         }}
       >
         {/* Inner viewport — clips exactly to the frame region, no more */}
-        <div style={{
-          position: "relative",
-          width: frame.width * scale,
-          height: frame.height * scale,
-          overflow: "hidden",
-          flexShrink: 0,
-        }}>
+        <div
+          ref={frameBoxRef}
+          style={{
+            position: "relative",
+            width: frame.width * scale,
+            height: frame.height * scale,
+            overflow: "hidden",
+            flexShrink: 0,
+            transform: view.scale === 1 && view.panX === 0 && view.panY === 0
+              ? undefined
+              : `translate(${view.panX}px, ${view.panY}px) scale(${view.scale})`,
+            transformOrigin: "center center",
+          }}
+        >
           <ScreenMedia
             screen={screen}
             style={{
@@ -381,6 +557,24 @@ export function FrameModal({ frame, allFrames, monitor, screen, sendAction, onSw
             }}
           />
         </div>
+        {view.scale > 1.02 && (
+          <button
+            type="button"
+            data-overlay=""
+            title="Fit"
+            onClick={(e) => { e.stopPropagation(); resetView(); }}
+            style={{
+              position: "absolute", top: 10, right: 10, zIndex: 5,
+              padding: "6px 12px", borderRadius: 14,
+              border: "1px solid rgba(255,255,255,0.2)",
+              background: "rgba(0,0,0,0.55)", color: "#fff",
+              fontSize: 12, fontWeight: 600, cursor: "pointer",
+            }}
+          >
+            Fit
+          </button>
+        )}
+        <ScrollStick onScroll={sendStickScroll} />
         {clickFeedback && (
           <div style={{
             position: "absolute", left: clickFeedback.x - 12, top: clickFeedback.y - 12,

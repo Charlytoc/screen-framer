@@ -154,8 +154,9 @@ def handle_action(msg: dict, saved_frames: dict):
         rel_x   = msg.get("rel_x", 0.5)
         rel_y   = msg.get("rel_y", 0.5)
         delta_y = int(msg.get("delta_y", 0) or 0)
-        if not delta_y:
-            print("[agent] scroll ignored: delta_y=0")
+        delta_x = int(msg.get("delta_x", 0) or 0)
+        if not delta_y and not delta_x:
+            print("[agent] scroll ignored: delta is 0")
             return
         # Prefer real observation-frame geometry; __main__ / unknown → monitor pixels.
         if frame and all(k in frame for k in ("x", "y", "width", "height")):
@@ -166,8 +167,11 @@ def handle_action(msg: dict, saved_frames: dict):
         else:
             print(f"[agent] scroll ignored: no coords (frame_id={frame_id!r})")
             return
-        print(f"[agent] scroll delta_y={delta_y} at ({x}, {y})")
-        pyautogui.scroll(delta_y, x=x, y=y)
+        print(f"[agent] scroll delta_x={delta_x} delta_y={delta_y} at ({x}, {y})")
+        if delta_y:
+            pyautogui.scroll(delta_y, x=x, y=y)
+        if delta_x:
+            pyautogui.hscroll(delta_x, x=x, y=y)
 
 
 # ── WebRTC helpers ─────────────────────────────────────────────────────────────
